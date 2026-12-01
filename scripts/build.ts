@@ -60,16 +60,26 @@ import { PLATFORM_MODULES } from "./platform.ts";
 const PLUGIN_ID = "dsh-generative-ui";
 
 /**
- * bun's `external` matches subpaths too, so listing `react-dom` (which IS a platform
- * module) also externalizes `react-dom/server` — which is NOT, and would die at
- * materialization with "missed the module table". Resolving it to an absolute path
- * here takes it out of specifier matching entirely, so it gets bundled.
+ * `react-dom/server` is not a platform module (`platform.ts`), and bun's `external` matches
+ * subpaths, so listing `react-dom` externalizes it too — it would die at materialization with
+ * "missed the module table". It cannot simply be bundled either: the renderer we have is
+ * react-dom-server 18, which reads `React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED`
+ * at module scope, and a React 19 shell (dsh 0.2.3+) does not carry that object — the client
+ * half then failed to load at all with "reading 'ReactCurrentDispatcher'". The specifier is
+ * redirected to `src/client/react-dom-server.ts`, which decides at runtime whether the shell
+ * can run the 18 renderer and only then requires it, so a React 19 shell never evaluates it.
  */
-const bundleReactDomServer: import("bun").BunPlugin = {
-  name: "bundle-react-dom-server",
+const reactDomServerShim: import("bun").BunPlugin = {
+  name: "react-dom-server-shim",
   setup(build) {
-    const resolved = Bun.resolveSync("react-dom/server.browser.js", resolve(import.meta.dir, ".."));
-    build.onResolve({ filter: /^react-dom\/server$/ }, () => ({ path: resolved }));
+    const shim = resolve(import.meta.dir, "../src/client/react-dom-server.ts");
+    const renderer = Bun.resolveSync("react-dom/server.browser.js", resolve(import.meta.dir, ".."));
+    build.onResolve({ filter: /^react-dom\/server$/ }, () => ({ path: shim }));
+    // `src/client/react-dom-server-18.ts` requires the renderer itself through this name: a bare
+    // `require("react-dom/server.browser")` is left as a runtime call the shell cannot answer,
+    // while an absolute path gets linked into the bundle — lazily, because the require sits in
+    // that module's initialiser.
+    build.onResolve({ filter: /^#react-dom-server-18$/ }, () => ({ path: renderer }));
   },
 };
 
@@ -93,11 +103,12 @@ const client = await Bun.build({
   target: "browser",
   format: "cjs",
   external: PLATFORM_MODULES,
-  // partial-react's preflight imports `react-dom/server`, whose exports map only routes to
-  // server.browser.js under the `browser` condition — without it the Node build comes in and
-  // drags require("stream"/"url"/"util") into a browser bundle.
+  // The shim's renderer is reached through an absolute path, so the `browser` condition no longer
+  // decides which react-dom/server build comes in; keeping it still matters for the rest of the
+  // graph: without it the Node builds come in and drag require("stream"/"url"/"util") into a
+  // browser bundle.
   conditions: ["browser"],
-  plugins: [bundleReactDomServer],
+  plugins: [reactDomServerShim],
   // Pinned, because otherwise the bundle depends on the CALLER'S environment. Bun picks the JSX
   // runtime from NODE_ENV and the `define` below does not reach the transform — it rewrites
   // strings in the code. Measured: `NODE_ENV=production bun run build` emits 0
